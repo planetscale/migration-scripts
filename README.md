@@ -12,6 +12,10 @@ Pair with the [pgcopydb instance templates](./pgcopydb-templates) to provision a
 
 This direct migration uses logical replication and, optionally, a proxy which can manage connections and sequences for a zero-downtime migration.
 
+## [Postgres to Neki: source preflight](./neki-import)
+
+Before an import into Neki, PlanetScale's sharded Postgres, run one script on your source database: it checks the roles, grants and settings the import needs, makes the role changes it can when asked, and prints a summary to send back to PlanetScale.
+
 ## [Heroku Postgres to PlanetScale for Postgres](./heroku-planetscale)
 
 Heroku notably does not support logical replication. This strategy uses Bucardo to manage trigger-based asynchronous replication from Heroku into PlanetScale for Postgres.
