@@ -36,29 +36,15 @@ export SPLIT_TABLES_LARGER_THAN=50GB
 
 # Output plugin for CDC. pgoutput is part of PostgreSQL core, so the source
 # server needs no extension. Use wal2json only if the migration needs it.
-# With wal2json, preflight-check.sh and run-migration.sh probe the source plugin
-# version. wal2json 2.6+: run-migration.sh adds --wal2json-numeric-as-string so
-# numbers stay exact. Older wal2json: FAIL if CDC would round an in-scope column
-# (bigint/numeric above 2^53, or numeric wider than 15 digits), WARN otherwise.
+# wal2json: preflight and run-migration.sh check big numbers stay exact (README "wal2json numbers").
 export OUTPUT_PLUGIN=pgoutput
 
 # Publication the pgoutput plugin streams from, passed as --publication.
 export PUBLICATION_NAME=migration_pub
 
-# With wal2json, preflight-check.sh and run-migration.sh probe the source's wal2json with a
-# temporary slot. Slot creation waits for open transactions; this bounds the wait, in whole
-# seconds (default 60; "60s" also works). 0 turns the timeout off: the probe then waits as long
-# as the oldest open transaction does. Anything else (500ms, 2min, -1, abc) is rejected before
-# any SQL runs, and run-migration.sh stops.
+# wal2json only: seconds the version probe waits for open transactions (default 60, 0 = no limit).
 #export WAL2JSON_PROBE_TIMEOUT=60
-# run-migration.sh stops before the copy when the probe cannot tell the wal2json version
-# (timeout, no free slot, no privilege, any other error), or when old wal2json would round
-# in-scope columns. Answer for it here, and the answer is logged to migration.log:
-#   yes  the source's wal2json is 2.6+: add --wal2json-numeric-as-string
-#   no   run without the flag: accepts rounding on old wal2json; with an unknown version
-#        it still stops if an in-scope column would round
-# Leave unset to let the probe decide. It never overrides wal2json missing or not allowed,
-# and yes is refused when the probe shows wal2json older than 2.6.
+# wal2json only: answer when the probe can't tell the version. yes = 2.6+, add the flag; no = without it.
 #export WAL2JSON_NUMERIC_AS_STRING=yes
 
 # ── Filters ───────────────────────────────────────────────────────────────────

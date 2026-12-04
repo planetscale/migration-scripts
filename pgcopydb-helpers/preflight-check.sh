@@ -9,7 +9,10 @@
 # mid-migration failures: wrong wal_level, missing replication permissions,
 # full replication slots, conflicting publications, leftover state, etc.
 #
-# Read-only — makes no modifications to either database.
+# Read-only, with one exception: with OUTPUT_PLUGIN=wal2json, check 18 creates and
+# drops a temporary logical slot (pgcopydb_w2j_probe_*) on the source to read the
+# wal2json version. It needs a free slot and can wait up to WAL2JSON_PROBE_TIMEOUT
+# on open transactions.
 #
 set -euo pipefail
 
@@ -35,9 +38,10 @@ set +a
 set -u
 
 # --- Read-only safety belt ---
-# This script only reads. default_transaction_read_only blocks any accidental
-# write, and the statement/lock timeouts keep a check from hanging on a busy
-# database — important when querying the live source. Exported so every psql call
+# Apart from the wal2json probe (which turns it off for its own session), this
+# script only reads. default_transaction_read_only blocks any accidental write,
+# and the statement/lock timeouts keep a check from hanging on a busy database
+# — important when querying the live source. Exported so every psql call
 # inherits it.
 export PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000 -c lock_timeout=5000'
 
