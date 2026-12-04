@@ -45,7 +45,7 @@ wal2json_numbers_check() {
             fi
             count=${big%%|*}; rest=${big#*|}; qual=${rest%%|*}; reason=${rest#*|}
             if [ "${count:-0}" -eq 0 ]; then
-                echo "WARN|noflag|source wal2json < 2.6. No in-scope bigint/numeric value above 2^53 and no numeric wider than 15 digits, so CDC rounds nothing today. Upgrade wal2json before that changes"
+                echo "WARN|noflag|source wal2json < 2.6. No in-scope bigint/numeric value above 2^53 seen and no numeric wider than 15 digits. Unindexed columns are only seen after ANALYZE, so run ANALYZE on the source if it has not run. Upgrade wal2json before values grow past 2^53"
             elif [ "$ov" = "no" ]; then
                 echo "WARN|noflag|source wal2json < 2.6 and $count column(s) CDC will round (e.g. $qual $reason). WAL2JSON_NUMERIC_AS_STRING=no, so the run starts without the flag and accepts the rounding"
             else
