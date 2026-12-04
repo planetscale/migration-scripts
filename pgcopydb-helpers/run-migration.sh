@@ -57,6 +57,38 @@ INDEX_JOBS="${INDEX_JOBS:-6}"
 SPLIT_TABLES_LARGER_THAN="${SPLIT_TABLES_LARGER_THAN:-50GB}"
 OUTPUT_PLUGIN="${OUTPUT_PLUGIN:-pgoutput}"
 
+PLUGIN_ARGS=(--plugin "$OUTPUT_PLUGIN")
+# pgcopydb only accepts --publication with pgoutput; with wal2json it exits at startup.
+if [ "$OUTPUT_PLUGIN" = "pgoutput" ]; then
+    PLUGIN_ARGS+=(--publication "$PUBLICATION_NAME")
+fi
+# wal2json: same decision as preflight check 18 (see wal2json-probe.sh). Lines for a run that
+# goes ahead are logged below; a run that stops has no log yet, so those go to stderr.
+W2J_LOG_LINES=()
+if [ "$OUTPUT_PLUGIN" = "wal2json" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    source "$SCRIPT_DIR/filters-lib.sh"
+    source "$SCRIPT_DIR/wal2json-probe.sh"
+    [ -f "$FILTER_FILE" ] && parse_filters_ini "$FILTER_FILE"
+    W2J=$(wal2json_numbers_check "$PGCOPYDB_SOURCE_PGURI" "$(schema_clause "n.nspname")" "$(table_clause "n.nspname" "c.relname")")
+    W2J_HEAD=${W2J%%$'\n'*}
+    W2J_LEVEL=${W2J_HEAD%%|*}; W2J_ACTION=${W2J_HEAD#*|}; W2J_ACTION=${W2J_ACTION%%|*}
+    W2J_MSG=${W2J_HEAD#*|}; W2J_MSG=${W2J_MSG#*|}
+    case "$W2J_ACTION" in
+        flag) PLUGIN_ARGS+=(--wal2json-numeric-as-string) ;;
+        noflag) ;;
+        *)
+            echo "ERROR: wal2json numbers: $W2J_MSG" >&2
+            if [ "$W2J" != "$W2J_HEAD" ]; then printf '%s\n' "${W2J#*$'\n'}" >&2; fi
+            echo "ERROR: not starting the migration." >&2
+            exit 1 ;;
+    esac
+    if [ "$W2J_LEVEL" = "PASS" ]; then
+        W2J_LOG_LINES+=("wal2json check: $W2J_MSG")
+    else
+        W2J_LOG_LINES+=("WARN: wal2json numbers: $W2J_MSG")
+    fi
+fi
 
 mkdir -p "$MIGRATION_DIR"
 cd "$MIGRATION_DIR"
@@ -73,15 +105,18 @@ fi
     echo ""
     echo "=========================================="
     echo "Starting clone --follow at $(date)"
-    echo "Plugin: $OUTPUT_PLUGIN | table-jobs: $TABLE_JOBS | index-jobs: $INDEX_JOBS"
-    echo "Publication: $PUBLICATION_NAME"
+    echo "Plugin: ${PLUGIN_ARGS[*]:1} | table-jobs: $TABLE_JOBS | index-jobs: $INDEX_JOBS"
+    if [ "$OUTPUT_PLUGIN" = "pgoutput" ]; then
+        echo "Publication: $PUBLICATION_NAME"
+    fi
+    # ${a[@]+"${a[@]}"}: an empty array is unbound under set -u in bash <= 4.3.
+    for w2j_line in ${W2J_LOG_LINES[@]+"${W2J_LOG_LINES[@]}"}; do echo "$w2j_line"; done
     echo "Split tables larger than: $SPLIT_TABLES_LARGER_THAN | filter: $FILTER_FILE"
     echo "=========================================="
 
     "$PGCOPYDB_BIN" clone \
         --follow \
-        --plugin "$OUTPUT_PLUGIN" \
-        --publication "$PUBLICATION_NAME" \
+        "${PLUGIN_ARGS[@]}" \
         --verbose \
         --source "$PGCOPYDB_SOURCE_PGURI" \
         --target "$PGCOPYDB_TARGET_PGURI" \

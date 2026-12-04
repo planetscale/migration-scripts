@@ -9,7 +9,10 @@
 # mid-migration failures: wrong wal_level, missing replication permissions,
 # full replication slots, conflicting publications, leftover state, etc.
 #
-# Read-only — makes no modifications to either database.
+# Read-only, with one exception: with OUTPUT_PLUGIN=wal2json, check 18 creates and
+# drops a temporary logical slot (pgcopydb_w2j_probe_*) on the source to read the
+# wal2json version. It needs a free slot and can wait up to WAL2JSON_PROBE_TIMEOUT
+# on open transactions.
 #
 set -euo pipefail
 
@@ -19,6 +22,8 @@ set -euo pipefail
 # no prerequisites, and everything below can rely on the helpers being present.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/filters-lib.sh"
+# Check 18 shares wal2json_numbers_check with run-migration.sh.
+source "$SCRIPT_DIR/wal2json-probe.sh"
 
 # --- Load environment ---
 if [ ! -f ~/.env ]; then
@@ -33,9 +38,10 @@ set +a
 set -u
 
 # --- Read-only safety belt ---
-# This script only reads. default_transaction_read_only blocks any accidental
-# write, and the statement/lock timeouts keep a check from hanging on a busy
-# database — important when querying the live source. Exported so every psql call
+# Apart from the wal2json probe (which turns it off for its own session), this
+# script only reads. default_transaction_read_only blocks any accidental write,
+# and the statement/lock timeouts keep a check from hanging on a busy database
+# — important when querying the live source. Exported so every psql call
 # inherits it.
 export PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000 -c lock_timeout=5000'
 
@@ -356,6 +362,21 @@ if [ -n "$PGCOPYDB_BIN" ] && [ -x "$PGCOPYDB_BIN" ]; then
     pass "pgcopydb binary" "$PGCOPYDB_BIN"
 else
     fail "pgcopydb binary" "not found on PATH or under /usr/lib/postgresql/*/bin/"
+fi
+
+# 18. wal2json numbers: same decision as run-migration.sh (wal2json-probe.sh).
+if [ "${OUTPUT_PLUGIN:-pgoutput}" != "wal2json" ]; then
+    pass "wal2json numbers" "${OUTPUT_PLUGIN:-pgoutput} — numbers stay exact"
+else
+    W2J=$(wal2json_numbers_check "$PGCOPYDB_SOURCE_PGURI" "$_schema_where" "$_table_filter")
+    W2J_HEAD=${W2J%%$'\n'*}
+    W2J_MSG=${W2J_HEAD#*|}; W2J_MSG=${W2J_MSG#*|}
+    case "${W2J_HEAD%%|*}" in
+        PASS) pass "wal2json numbers" "$W2J_MSG" ;;
+        WARN) warn "wal2json numbers" "$W2J_MSG" ;;
+        *)    fail "wal2json numbers" "$W2J_MSG" ;;
+    esac
+    if [ "$W2J" != "$W2J_HEAD" ]; then printf '%s\n' "${W2J#*$'\n'}"; fi
 fi
 
 # ── Summary ────────────────────────────────────────────────────────
