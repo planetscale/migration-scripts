@@ -1,37 +1,8 @@
 #!/bin/bash
 #
-# wal2json-probe.sh — checks that the source's wal2json accepts the
-# numeric-data-types-as-string option that --wal2json-numeric-as-string asks for,
-# and whether in-scope int8/numeric values exceed 2^53.
-#
-# Sourced by preflight-check.sh (wal2json numbers) and run-migration.sh (fail
-# fast before the copy). Not run directly.
-#
-# wal2json_probe URI prints one line "STATUS|KIND|detail" and always returns 0.
-#   PASS|ok           wal2json accepts the option (2.6 or later)
-#   FAIL|old_version  wal2json rejects the option (older than 2.6): pgcopydb would copy
-#   FAIL|not_installed   everything, then stop at the first START_REPLICATION
-#   FAIL|not_allowed
-#   FAIL|bad_timeout  WAL2JSON_PROBE_TIMEOUT is not a whole number of seconds (no SQL is run)
-#   WARN|timeout      the probe could not run, so nothing is known either way;
-#   WARN|slots_full   run-migration.sh stops on these two unless WAL2JSON_PROBE_SKIP=1
-#   WARN|no_privilege
-#   WARN|error
-#
-# How: create a TEMPORARY logical slot (dropped when the session ends, even on
-# error), peek one change with the option, drop the slot. wal2json has no
-# version function, so an old one is reported as "older than 2.6".
-# Slot creation waits for open transactions, so it runs under
-# WAL2JSON_PROBE_TIMEOUT: whole seconds (default 60; a trailing "s" is accepted, so 60s
-# still works; 0 turns the timeout off and the probe waits as long as it takes).
-# A timeout is a WARN naming the oldest open transaction.
-#
-# wal2json_large_numbers URI [schema_clause] [table_clause] prints
-# "COUNT|schema.table.col|max" (0|| when none) or "ERROR|detail". Always returns 0.
-# schema_clause / table_clause are filters-lib.sh fragments (schema_clause n.nspname,
-# table_clause n.nspname c.relname). Read-only: exact min()/max() on columns that
-# lead a btree index (including on partitions), pg_stats for the rest. Unindexed
-# never-analyzed columns are skipped; an un-ANALYZEd PK is still caught.
+# wal2json-probe.sh: decides whether a wal2json run gets --wal2json-numeric-as-string.
+# Sourced by preflight-check.sh (check 18) and run-migration.sh. Not run directly.
+# Background and the full decision table: README.md "Output plugin".
 
 WAL2JSON_PROBE_SLOT_PREFIX="pgcopydb_w2j_probe_"
 
@@ -41,23 +12,69 @@ _w2j_oldest_xact() {
     _w2j_q "$1" "SELECT format('pid %s, transaction open for %s, state %s', pid, date_trunc('second', now() - xact_start), coalesce(state, 'unknown')) FROM pg_stat_activity WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL) ORDER BY xact_start LIMIT 1" | head -n1
 }
 
-# First line is the FAIL detail; the rest is the shared fix text.
-wal2json_old_with_big_text() {
-    local qual="$1" val="$2"
-    printf '%s max %s > 2^53 and source wal2json < 2.6 — CDC will round these values.\n' "$qual" "$val"
-    printf '         Fix: upgrade your Postgres to a version shipping wal2json 2.6 or newer (e.g. Aurora, Supabase, Crunchy Data, self-managed).\n'
-    printf '              run-migration.sh then adds --wal2json-numeric-as-string automatically.\n'
-    printf '         Alternative if you can'\''t upgrade: set OUTPUT_PLUGIN=pgoutput in ~/.env\n'
-    printf '         To accept rounding anyway: WAL2JSON_PROBE_SKIP=1 (logged)\n'
+# wal2json_numbers_check URI [schema_clause] [table_clause] prints "LEVEL|ACTION|message",
+# then optional fix lines. LEVEL is PASS, WARN or FAIL. ACTION is flag (add
+# --wal2json-numeric-as-string), noflag (run without it) or stop (do not start).
+# WAL2JSON_NUMERIC_AS_STRING=yes|no is the operator's answer when the probe has none.
+wal2json_numbers_check() {
+    local uri="$1" schema_where="${2:-}" table_filter="${3:-}" ov="${WAL2JSON_NUMERIC_AS_STRING:-}"
+    local w2j kind detail big count rest qual reason
+    case "$ov" in
+        ""|yes|no) ;;
+        *) echo "FAIL|stop|WAL2JSON_NUMERIC_AS_STRING='$ov' is not valid: use yes, no, or leave it unset"; return 0 ;;
+    esac
+    w2j=$(wal2json_probe "$uri")
+    kind=${w2j#*|}; kind=${kind%%|*}
+    detail=${w2j#*|}; detail=${detail#*|}
+    case "${w2j%%|*}|$kind" in
+        PASS\|*)
+            echo "PASS|flag|wal2json 2.6+, so run-migration.sh adds --wal2json-numeric-as-string and numbers stay exact" ;;
+        FAIL\|old_version)
+            if [ "$ov" = "yes" ]; then
+                echo "FAIL|stop|WAL2JSON_NUMERIC_AS_STRING=yes, but $detail"; return 0
+            fi
+            big=$(wal2json_large_numbers "$uri" "$schema_where" "$table_filter")
+            if [[ "$big" == ERROR* ]]; then
+                if [ "$ov" = "no" ]; then
+                    echo "WARN|noflag|source wal2json < 2.6 and the column scan failed (${big#ERROR|}). WAL2JSON_NUMERIC_AS_STRING=no, so the run starts without the flag and accepts any rounding"
+                else
+                    echo "FAIL|stop|source wal2json < 2.6 and could not scan in-scope bigint/numeric columns (${big#ERROR|})"
+                    echo "         To start anyway and accept any rounding: WAL2JSON_NUMERIC_AS_STRING=no (logged)"
+                fi
+                return 0
+            fi
+            count=${big%%|*}; rest=${big#*|}; qual=${rest%%|*}; reason=${rest#*|}
+            if [ "${count:-0}" -eq 0 ]; then
+                echo "WARN|noflag|source wal2json < 2.6. No in-scope bigint/numeric value above 2^53 and no numeric wider than 15 digits, so CDC rounds nothing today. Upgrade wal2json before that changes"
+            elif [ "$ov" = "no" ]; then
+                echo "WARN|noflag|source wal2json < 2.6 and $count column(s) CDC will round (e.g. $qual $reason). WAL2JSON_NUMERIC_AS_STRING=no, so the run starts without the flag and accepts the rounding"
+            else
+                echo "FAIL|stop|$count column(s) CDC will round on wal2json < 2.6 (e.g. $qual $reason)"
+                echo "         Fix: upgrade the source to an engine version that ships wal2json 2.6+; run-migration.sh then adds --wal2json-numeric-as-string."
+                echo "         Or set OUTPUT_PLUGIN=pgoutput in ~/.env. To accept the rounding: WAL2JSON_NUMERIC_AS_STRING=no (logged)"
+            fi ;;
+        FAIL\|*)
+            echo "FAIL|stop|$detail" ;;
+        *)
+            # timeout, full slots, no privilege, any other error: the version is unknown, so fail closed.
+            case "$ov" in
+                yes) echo "WARN|flag|$detail. WAL2JSON_NUMERIC_AS_STRING=yes, so the flag is added. If the source's wal2json is older than 2.6, CDC stops at the first START_REPLICATION after the copy" ;;
+                no)  echo "WARN|noflag|$detail. WAL2JSON_NUMERIC_AS_STRING=no, so the run starts without the flag and accepts rounding of values above 2^53 or wider than 15 digits" ;;
+                *)   echo "FAIL|stop|$detail"
+                     echo "         Fix the cause and rerun. If you know the source's wal2json version, set WAL2JSON_NUMERIC_AS_STRING=yes (2.6+) or no (older; accepts rounding)" ;;
+            esac ;;
+    esac
+    return 0
 }
 
+# wal2json_probe URI prints "STATUS|KIND|detail": PASS|ok (2.6+), FAIL|old_version,
+# FAIL|not_installed, FAIL|not_allowed, FAIL|bad_timeout, or WARN|<kind> when it could not tell.
+# It peeks one change through a temporary slot because wal2json reports no version to SQL.
 wal2json_probe() {
     local uri="$1" raw="${WAL2JSON_PROBE_TIMEOUT:-60}" secs timeout slot pre priv free max out rc left oldest err
-    # Temporary slots are writes. preflight-check.sh exports default_transaction_read_only=on
-    # via PGOPTIONS; override for this function so the peek can run.
+    # Temporary slots are writes; preflight-check.sh exports default_transaction_read_only=on.
     local -x PGOPTIONS="-c default_transaction_read_only=off"
-    # statement_timeout reads a bare number as milliseconds. Take whole seconds, check them
-    # here, before any SQL, and pass Postgres only a number we built ("<n>s", or 0 for off).
+    # statement_timeout reads a bare number as milliseconds, so only pass "<n>s" or 0.
     if [[ "$raw" =~ ^([0-9]+)s?$ ]] && [ "${#BASH_REMATCH[1]}" -le 7 ] && [ "$((10#${BASH_REMATCH[1]}))" -le 2147483 ]; then
         secs=$((10#${BASH_REMATCH[1]}))
     else
@@ -66,7 +83,6 @@ wal2json_probe() {
     if [ "$secs" -eq 0 ]; then timeout=0; else timeout="${secs}s"; fi
     slot="${WAL2JSON_PROBE_SLOT_PREFIX}$$_$(date +%s)"
 
-    # 1. Can we make a slot at all? REPLICATION (or rds_replication on RDS/Aurora) and a free slot.
     pre=$(_w2j_q "$uri" "SELECT (r.rolreplication OR r.rolsuper OR CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN pg_has_role(current_user, 'rds_replication', 'member') ELSE false END)::text || '|' || (current_setting('max_replication_slots')::int - (SELECT count(*) FROM pg_replication_slots))::text || '|' || current_setting('max_replication_slots') FROM pg_roles r WHERE r.rolname = current_user")
     if [[ "$pre" != *"|"*"|"* ]]; then
         echo "WARN|error|could not check replication privileges on the source: $(echo "$pre" | head -n1)"; return 0
@@ -79,9 +95,7 @@ wal2json_probe() {
         echo "WARN|slots_full|max_replication_slots is full ($max of $max in use), so wal2json support could not be probed. pgcopydb needs a free slot too; drop an unused slot or raise max_replication_slots"; return 0
     fi
 
-    # 2. Probe in one session: the temporary slot goes away when psql exits, error or not.
-    # Slot creation waits on a lock per open transaction, so lock_timeout (preflight-check.sh sets
-    # 5s in PGOPTIONS) would cut it short; only WAL2JSON_PROBE_TIMEOUT bounds the wait here.
+    # Slot creation waits on each open transaction's lock, so preflight's 5s lock_timeout is lifted.
     out=$(psql "$uri" -X -A -t -q -v ON_ERROR_STOP=1 -v slot="$slot" 2>&1 <<SQL
 SET statement_timeout = '$timeout';
 SET lock_timeout = 0;
@@ -93,7 +107,6 @@ SQL
     rc=$?
     err=$(echo "$out" | grep -m1 -E 'ERROR|FATAL|error' | sed -E 's/^.*(ERROR|FATAL): +//')
 
-    # 3. Never leave a slot behind.
     left=$(_w2j_q "$uri" "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '$slot'")
     if [ "$left" != "0" ]; then
         _w2j_q "$uri" "SELECT pg_drop_replication_slot('$slot')" >/dev/null
@@ -110,8 +123,13 @@ SQL
     elif [[ "$out" == *"may not be used as an output plugin"* ]]; then
         echo "FAIL|not_allowed|the source does not allow wal2json as an output plugin ($err). Add it to output_plugin_libraries, or use OUTPUT_PLUGIN=pgoutput"
     elif [[ "$out" == *"statement timeout"* ]]; then
-        oldest=$(_w2j_oldest_xact "$uri")
-        echo "WARN|timeout|creating the probe slot timed out after ${secs}s (WAL2JSON_PROBE_TIMEOUT): slot creation waits for open transactions to finish. Oldest open transaction: ${oldest:-none found}. pgcopydb will wait for it the same way. Set WAL2JSON_PROBE_TIMEOUT to wait longer, or end that transaction"
+        if [ "$(_w2j_q "$uri" "SELECT pg_is_in_recovery()")" = "t" ]; then
+            echo "WARN|timeout|creating the probe slot timed out after ${secs}s (WAL2JSON_PROBE_TIMEOUT). The source is a standby: slot creation waits for the primary to log a running-transactions snapshot, and the primary's open transactions are not visible here. Run SELECT pg_log_standby_snapshot(); on the primary, or wait for its open transactions to end. pgcopydb will wait the same way"
+        else
+            oldest=$(_w2j_oldest_xact "$uri")
+            [ -n "$oldest" ] || oldest="none visible to $(_w2j_q "$uri" "SELECT current_user") (without pg_read_all_stats, sessions of other roles are hidden)"
+            echo "WARN|timeout|creating the probe slot timed out after ${secs}s (WAL2JSON_PROBE_TIMEOUT): slot creation waits for open transactions to finish. Oldest open transaction: $oldest. pgcopydb will wait for it the same way. Set WAL2JSON_PROBE_TIMEOUT to wait longer, or end that transaction"
+        fi
     elif [[ "$out" == *"replication slots are in use"* ]]; then
         echo "WARN|slots_full|all replication slots are in use, so wal2json support could not be probed. pgcopydb needs a free slot too; drop an unused slot or raise max_replication_slots"
     elif [[ "$out" == *"permission denied"* || "$out" == *"must be superuser or replication role"* || "$out" == *"REPLICATION attribute"* ]]; then
@@ -122,8 +140,11 @@ SQL
     return 0
 }
 
-# In-scope int8 / bigint / numeric (and domains over them) with abs(value) > 2^53.
-# $2 / $3 are optional SQL fragments from filters-lib.sh (schema_clause / table_clause).
+# wal2json_large_numbers URI [schema_clause] [table_clause] prints "COUNT|schema.table.col|reason"
+# ("0||" when none) or "ERROR|detail". It lists the in-scope columns that CDC rounds through a
+# double: int8/numeric values above 2^53, and numeric columns with no precision limit or more
+# than 15 digits with a fractional scale. Read-only. The clauses are filters-lib.sh fragments.
+# shortcut: values in unindexed, never-analyzed columns are not seen; add a scan if that bites.
 wal2json_large_numbers() {
     local uri="$1" schema_where="${2:-}" table_filter="${3:-}" out rc err line
     out=$(psql "$uri" -X -A -t -q -v ON_ERROR_STOP=1 2>&1 <<SQL
@@ -131,20 +152,30 @@ SET statement_timeout = '30s';
 SET lock_timeout = '5s';
 SET default_transaction_read_only = on;
 WITH RECURSIVE numericish AS (
-    SELECT oid FROM pg_type WHERE oid IN ('int8'::regtype, 'numeric'::regtype)
+    SELECT oid, oid = 'numeric'::regtype AS isnum FROM pg_type WHERE oid IN ('int8'::regtype, 'numeric'::regtype)
     UNION
-    SELECT t.oid FROM pg_type t JOIN numericish n ON t.typbasetype = n.oid WHERE t.typtype = 'd'
+    SELECT t.oid, n.isnum FROM pg_type t JOIN numericish n ON t.typbasetype = n.oid WHERE t.typtype = 'd'
 ),
 cols AS (
-    SELECT n.nspname, c.relname, a.attname, a.attnum, c.oid AS relid
+    SELECT n.nspname, c.relname, a.attname, a.attnum, c.oid AS relid, c.relispartition, nt.isnum,
+           CASE WHEN a.atttypmod <> -1 THEN a.atttypmod ELSE t.typtypmod END AS typmod
     FROM pg_attribute a
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN numericish nt ON nt.oid = a.atttypid
+    JOIN pg_type t ON t.oid = a.atttypid
     WHERE a.attnum > 0 AND NOT a.attisdropped
       AND c.relkind IN ('r', 'p')
-      AND a.atttypid IN (SELECT oid FROM numericish)
       AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'
       ${schema_where}${table_filter}
+),
+wide_numeric AS (
+    SELECT nspname, relname, attname,
+           CASE WHEN typmod = -1 THEN 'is numeric with no precision limit'
+                ELSE format('is numeric(%s,%s), wider than 15 digits', prec, scale) END AS reason
+    FROM (SELECT *, ((typmod - 4) >> 16) & 65535 AS prec, (((typmod - 4) & 2047) # 1024) - 1024 AS scale
+          FROM cols WHERE isnum AND NOT relispartition) w
+    WHERE typmod = -1 OR (prec > 15 AND scale > 0)
 ),
 indexed_cols AS (
     SELECT cols.*
@@ -193,14 +224,20 @@ stats_bounds AS (
     WHERE i.relid IS NULL
     GROUP BY 1, 2, 3
 ),
-all_big AS (
-    SELECT nspname, relname, attname, absmax, extreme FROM idx_bounds WHERE absmax > 2::numeric ^ 53
+risky AS (
+    SELECT nspname, relname, attname, absmax, format('max %s > 2^53', extreme) AS reason FROM idx_bounds WHERE absmax > 2::numeric ^ 53
     UNION ALL
-    SELECT nspname, relname, attname, absmax, extreme FROM stats_bounds WHERE absmax > 2::numeric ^ 53
+    SELECT nspname, relname, attname, absmax, format('max %s > 2^53', extreme) FROM stats_bounds WHERE absmax > 2::numeric ^ 53
+    UNION ALL
+    SELECT nspname, relname, attname, NULL, reason FROM wide_numeric
+),
+example AS (
+    SELECT format('%I.%I.%I', nspname, relname, attname) AS qual, reason
+    FROM risky ORDER BY absmax DESC NULLS LAST, nspname, relname, attname LIMIT 1
 )
-SELECT coalesce((SELECT count(*) FROM all_big), 0)::text
-    || '|' || coalesce((SELECT format('%I.%I.%I', nspname, relname, attname) FROM all_big ORDER BY absmax DESC, nspname, relname, attname LIMIT 1), '')
-    || '|' || coalesce((SELECT extreme::text FROM all_big ORDER BY absmax DESC, nspname, relname, attname LIMIT 1), '');
+SELECT (SELECT count(DISTINCT (nspname, relname, attname)) FROM risky)::text
+    || '|' || coalesce((SELECT qual FROM example), '')
+    || '|' || coalesce((SELECT reason FROM example), '');
 SQL
 )
     rc=$?

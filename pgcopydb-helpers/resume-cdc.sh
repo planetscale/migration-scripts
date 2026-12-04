@@ -95,7 +95,7 @@ cp "$MIGRATION_DIR/schema/source.db" "$MIGRATION_DIR/schema/source.db.bak.$(date
 if [ "$OUTPUT_PLUGIN" = "wal2json" ] && [ "$(sed -n 5p "$MIGRATION_DIR/cdc/slot" 2>/dev/null)" = "false" ]; then
     {
         echo "WARN: this run started without --wal2json-numeric-as-string, and a resume cannot add it."
-        echo "WARN: bigints above 2^53 are rounded during CDC. Start a fresh run if any column holds them."
+        echo "WARN: bigints above 2^53 and numerics wider than 15 digits are rounded during CDC. Start a fresh run if any column holds them."
     } | tee -a "$LOGFILE" >&2
 fi
 

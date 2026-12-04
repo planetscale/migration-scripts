@@ -127,7 +127,7 @@ Validates all migration prerequisites before starting `pgcopydb clone --follow`.
 **Checks performed:**
 - **Source:** connectivity, `wal_level = logical`, replication permission (REPLICATION, SUPERUSER, or rds_replication), available replication slots, available WAL senders, leftover pgcopydb slot, FOR ALL TABLES publications, `wal_sender_timeout`, `max_slot_wal_keep_size` (PASS on `-1`; WARNs on any finite value, since the slot is invalidated if retained WAL exceeds it during the copy, and when the setting is absent or cannot be read), prepared transactions, per-schema read permissions (USAGE plus SELECT on tables, materialized views, and sequences) scoped to what `~/filters.ini` will migrate — matviews are counted as tables (relkind `'m'`) and called out in the detail line; schemas/tables outside the filter scope are skipped
 - **Target:** connectivity, replication permission, leftover pgcopydb schema, extension compatibility (FAILs if any source extension is absent on target — add missing ones to `[exclude-extension]` in `filters.ini` if the exclusion is intentional)
-- **Instance:** `~/filters.ini` exists (WARNs if it uses a pgcopydb-disallowed section combination — `include-only-table` with `exclude-schema`/`exclude-table`, or `include-only-schema` with `exclude-schema`), pgcopydb binary on PATH, wal2json numbers (pgoutput or wal2json 2.6+ PASS; older wal2json WARNs when no in-scope int8/numeric values exceed 2^53 and FAILs when they do; missing/disallowed wal2json FAILs)
+- **Instance:** `~/filters.ini` exists (WARNs if it uses a pgcopydb-disallowed section combination — `include-only-table` with `exclude-schema`/`exclude-table`, or `include-only-schema` with `exclude-schema`), pgcopydb binary on PATH, wal2json numbers (pgoutput or wal2json 2.6+ PASS; older wal2json WARNs when CDC would round nothing in scope and FAILs when it would; missing/disallowed wal2json, or a probe that can't tell the version, FAILs unless `WAL2JSON_NUMERIC_AS_STRING` answers it)
 
 **When to use:** Before every migration attempt. Run after setting up `~/.env` and `~/filters.ini` but before `~/start-migration-screen.sh`. Fix all FAILs before proceeding. Review WARNs — especially `wal_sender_timeout` (should be `0` for large migrations), `max_slot_wal_keep_size` (should be `-1`) and leftover state from previous attempts.
 
@@ -193,21 +193,24 @@ Shared Bash library, **sourced, not executed**, by `preflight-check.sh` (check 1
 
 `wal2json_probe <uri>` prints one line `STATUS|KIND|detail` and always returns 0. It creates a temporary logical slot named `pgcopydb_w2j_probe_<pid>_<epoch>` with `wal2json`, peeks one change with `numeric-data-types-as-string`, drops the slot, and checks that none is left behind. Slot creation runs under `statement_timeout` from `WAL2JSON_PROBE_TIMEOUT`: whole seconds, default `60`, a trailing `s` is accepted, `0` turns the timeout off (the probe then waits for the oldest open transaction, however long). The value is checked before any SQL; anything else (`500ms`, `2min`, `-1`, `abc`, above 2147483) gives `FAIL|bad_timeout`. The probe session sets `default_transaction_read_only=off` so it can run under preflight's read-only `PGOPTIONS`.
 
-`wal2json_large_numbers <uri> [schema_clause] [table_clause]` prints `COUNT|schema.table.col|max` (`0||` when none) or `ERROR|detail`, always returns 0. It is read-only. In-scope (filters-lib fragments) int8/bigint/numeric columns, including domains over them: exact `min()`/`max()` when the column leads a btree index (parent or partition), `pg_stats` histogram/MCV otherwise. Unindexed never-analyzed columns are skipped; an un-ANALYZEd PK is still caught. `wal2json_old_with_big_text <qual> <max>` prints the shared FAIL/fix lines.
+`wal2json_large_numbers <uri> [schema_clause] [table_clause]` prints `COUNT|schema.table.col|reason` (`0||` when none) or `ERROR|detail`, always returns 0. It is read-only and lists in-scope (filters-lib fragments) columns that CDC rounds through a double: int8/numeric values above 2^53 (exact `min()`/`max()` when the column leads a btree index, parent or partition, `pg_stats` histogram/MCV otherwise; unindexed never-analyzed columns are skipped), and numeric columns, including domains over numeric, with no precision limit or with a precision above 15 and a scale above 0. Partitions are skipped for the type rule, since the parent already lists the column.
 
-In `run-migration.sh`, the PASS line, the skip lines and any WARN that lets the run continue are printed once, from the logged block, so they reach the terminal and `migration.log`; lines for a run that stops go to stderr only (no migration directory exists yet). A `WAL2JSON_PROBE_SKIP` other than exactly `1` is reported as `WAL2JSON_PROBE_SKIP is not 1 (got: '...'), so it was ignored`. The skip uses `:` consistently. `--wal2json-numeric-as-string` is added only on `PASS|ok`. `Publication:` is printed only for pgoutput. The scripts run under `set -u` and must work on bash 4.2 (e.g. CentOS/RHEL 7), where an empty array is unbound: expand arrays that can be empty as `${a[@]+"${a[@]}"}`.
+`wal2json_numbers_check <uri> [schema_clause] [table_clause]` is the one decision both scripts use. It prints `LEVEL|ACTION|message`, then optional fix lines. `LEVEL` is `PASS`, `WARN` or `FAIL` (preflight maps it directly). `ACTION` is `flag` (add `--wal2json-numeric-as-string`), `noflag` (run without it) or `stop` (`run-migration.sh` exits 1 before the copy). `WAL2JSON_NUMERIC_AS_STRING` must be empty, `yes` or `no`; anything else is `FAIL|stop` before any SQL.
 
-| STATUS\|KIND | Meaning | `preflight-check.sh` | `run-migration.sh` |
-| --- | --- | --- | --- |
-| (not wal2json) | `OUTPUT_PLUGIN` is pgoutput (or anything other than wal2json) | PASS immediately (`pgoutput — numbers stay exact`) | no probe; `--publication` only; no numeric-as-string flag |
-| `PASS\|ok` | wal2json 2.6+ | PASS (`wal2json 2.6+ — run-migration.sh adds --wal2json-numeric-as-string automatically; large ids will stay exact`) | adds the flag and continues |
-| `FAIL\|old_version` and no in-scope values above 2^53 | wal2json older than 2.6, data fits in a JSON number | WARN, exit 0 | WARNs to the log, runs without the flag |
-| `FAIL\|old_version` and values above 2^53 | wal2json older than 2.6, CDC would round | FAIL (shared fix text) | exits 1 before the copy, unless `WAL2JSON_PROBE_SKIP=1`: then it warns, logs the skip, and runs without the flag (accept rounding) |
-| `FAIL\|not_installed`, `FAIL\|not_allowed` | wal2json is missing, or is not in `output_plugin_libraries` | FAIL | exits 1. `WAL2JSON_PROBE_SKIP=1` does not override this |
-| `FAIL\|bad_timeout` | `WAL2JSON_PROBE_TIMEOUT` is not whole seconds from 0 to 2147483; no SQL was run | FAIL | exits 1; the skip does not override it |
-| `WARN\|timeout` | slot creation waited past `WAL2JSON_PROBE_TIMEOUT` seconds for an open transaction, which the detail names (pid, age, state; no query text) | WARN | exits 1 (a `WAL2JSON_PROBE_SKIP` other than exactly `1` is named as ignored), unless `WAL2JSON_PROBE_SKIP=1`: then it warns, writes `wal2json probe skipped by WAL2JSON_PROBE_SKIP=1 (reason: ...)` to `migration.log`, and continues without the flag |
-| `WARN\|slots_full` | `max_replication_slots` is full (checked before creating, or "all replication slots are in use") | WARN | same as `timeout` |
-| `WARN\|no_privilege`, `WARN\|error` | no `REPLICATION`/`rds_replication`, or another probe error | WARN | warns (terminal and `migration.log`) and continues without the flag |
+In `run-migration.sh`, the lines for a run that goes ahead are printed once, from the logged block, so they reach the terminal and `migration.log`; lines for a run that stops go to stderr only (no migration directory exists yet). `Publication:` is printed only for pgoutput. The scripts run under `set -u` and must work on bash 4.2 (e.g. CentOS/RHEL 7), where an empty array is unbound: expand arrays that can be empty as `${a[@]+"${a[@]}"}`.
+
+| Probe result | Meaning | unset | `WAL2JSON_NUMERIC_AS_STRING=yes` | `=no` |
+| --- | --- | --- | --- | --- |
+| (not wal2json) | `OUTPUT_PLUGIN` is pgoutput or anything else | PASS, no probe, `--publication` only | same | same |
+| `PASS\|ok` | wal2json 2.6+ | `PASS\|flag` | `PASS\|flag` | `PASS\|flag` |
+| `FAIL\|old_version`, nothing CDC would round | wal2json older than 2.6 | `WARN\|noflag` | `FAIL\|stop` (yes contradicts the probe) | `WARN\|noflag` |
+| `FAIL\|old_version`, columns CDC would round, or the scan failed | wal2json older than 2.6 | `FAIL\|stop`, names one column | `FAIL\|stop` | `WARN\|noflag`, accepts rounding |
+| `FAIL\|not_installed`, `FAIL\|not_allowed`, `FAIL\|bad_timeout` | wal2json missing or disallowed, or a bad `WAL2JSON_PROBE_TIMEOUT` | `FAIL\|stop` | `FAIL\|stop` | `FAIL\|stop` |
+| `WARN\|timeout`, `WARN\|slots_full`, `WARN\|no_privilege`, `WARN\|error` | the version is unknown | `FAIL\|stop` (fails closed) | `WARN\|flag` | `WARN\|noflag`, accepts rounding |
+
+Docker scenarios for this table live in `tests/pgcopydb-helpers/` at the repo root, not here, because the templates copy `pgcopydb-helpers/*` onto every migration instance.
+
+A timeout detail names the oldest open transaction the role can see (pid, age, state; no query text), or says none is visible without `pg_read_all_stats`. On a standby it says slot creation waits for the primary's running-transactions snapshot and suggests `SELECT pg_log_standby_snapshot();` on the primary.
 
 Known gap: a slot taken between the free-slot pre-check and the probe's own slot creation gives the "all replication slots are in use" path; that race is handled in code but not tested.
 
@@ -625,7 +628,7 @@ Every tunable is set once in `~/.env` and picked up by every script that uses it
 | `OUTPUT_PLUGIN` | pgoutput | `--plugin` | run-migration.sh, resume-migration.sh, resume-cdc.sh |
 | `PUBLICATION_NAME` | `migration_pub` | `--publication` | run-migration.sh, resume-migration.sh, resume-cdc.sh |
 | `WAL2JSON_PROBE_TIMEOUT` | 60 (seconds) | — | preflight-check.sh, run-migration.sh (wal2json only) |
-| `WAL2JSON_PROBE_SKIP` | unset | — | run-migration.sh (wal2json only) |
+| `WAL2JSON_NUMERIC_AS_STRING` | unset | `--wal2json-numeric-as-string` | preflight-check.sh, run-migration.sh (wal2json only) |
 | `FILTER_FILE` | `~/filters.ini` | `--filter` | run-migration.sh, resume-migration.sh, resume-cdc.sh, preflight-check.sh, verify-migration.sh |
 | `SLACK_WEBHOOK_URL` | unset | — | slack-migration-alerts.sh |
 
@@ -635,7 +638,7 @@ Every tunable is set once in `~/.env` and picked up by every script that uses it
 
 `wal2json` and `test_decoding` remain supported. Set `OUTPUT_PLUGIN=wal2json` to use the previous plugin; the source server must have the `wal2json` extension installed.
 
-With `wal2json`, `run-migration.sh` adds `--wal2json-numeric-as-string` only when the source wal2json is 2.6+. Without it, bigints above 2^53 are rounded during CDC (pgcopydb parses JSON numbers as doubles), while the snapshot copy stays exact. The setting is fixed in the slot file when the run starts; a resume ignores the flag, so a run started without it needs a fresh start. Older wal2json with no in-scope values above 2^53 WARNs and runs without the flag; with values above 2^53 it stops unless `WAL2JSON_PROBE_SKIP=1`. See `wal2json-probe.sh`.
+With `wal2json`, `run-migration.sh` adds `--wal2json-numeric-as-string` only when the source wal2json is 2.6+, or when `WAL2JSON_NUMERIC_AS_STRING=yes` answers a probe that could not tell. Without it, bigints above 2^53 and numerics wider than 15 digits are rounded during CDC (pgcopydb parses JSON numbers as doubles), while the snapshot copy stays exact. The setting is fixed in the slot file when the run starts; a resume ignores the flag, so a run started without it needs a fresh start. Older wal2json WARNs and runs without the flag when CDC would round nothing in scope, and stops when it would (values above 2^53, or numeric wider than 15 digits) unless `WAL2JSON_NUMERIC_AS_STRING=no`. If the probe can't tell the version, the run stops unless `WAL2JSON_NUMERIC_AS_STRING` is `yes` or `no`. See `wal2json-probe.sh`.
 
 `OUTPUT_PLUGIN` and `SPLIT_TABLES_LARGER_THAN` must not change between a run and its resume. pgcopydb requires catalog consistency.
 

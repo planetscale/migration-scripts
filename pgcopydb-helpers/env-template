@@ -38,8 +38,8 @@ export SPLIT_TABLES_LARGER_THAN=50GB
 # server needs no extension. Use wal2json only if the migration needs it.
 # With wal2json, preflight-check.sh and run-migration.sh probe the source plugin
 # version. wal2json 2.6+: run-migration.sh adds --wal2json-numeric-as-string so
-# bigint/numeric values above 2^53 stay exact. Older wal2json: WARN and run
-# without the flag if no in-scope values exceed 2^53; FAIL if any do.
+# numbers stay exact. Older wal2json: FAIL if CDC would round an in-scope column
+# (bigint/numeric above 2^53, or numeric wider than 15 digits), WARN otherwise.
 export OUTPUT_PLUGIN=pgoutput
 
 # Publication the pgoutput plugin streams from, passed as --publication.
@@ -51,14 +51,14 @@ export PUBLICATION_NAME=migration_pub
 # as the oldest open transaction does. Anything else (500ms, 2min, -1, abc) is rejected before
 # any SQL runs, and run-migration.sh stops.
 #export WAL2JSON_PROBE_TIMEOUT=60
-# run-migration.sh stops before the copy when that probe times out, no replication slot is
-# free, or wal2json is older than 2.6 and in-scope bigint/numeric values exceed 2^53.
-# Set this to exactly 1 to start anyway; it warns and logs the skip (with the reason) to
-# migration.log. Other values (true, yes, 0) are ignored, and the stop message says so.
-# Timeout/slots: start without knowing the wal2json version. Old wal2json with values
-# above 2^53: accept rounding (the flag is not added; an old wal2json would reject it).
-# It never overrides wal2json missing or not allowed, or a bad WAL2JSON_PROBE_TIMEOUT.
-#export WAL2JSON_PROBE_SKIP=1
+# run-migration.sh stops before the copy when the probe cannot tell the wal2json version
+# (timeout, no free slot, no privilege, any other error), or when old wal2json would round
+# in-scope columns. Answer for it here, and the answer is logged to migration.log:
+#   yes  the source's wal2json is 2.6+: add --wal2json-numeric-as-string
+#   no   run without the flag and accept rounding
+# Leave unset to let the probe decide. It never overrides wal2json missing or not allowed,
+# and yes is refused when the probe shows wal2json older than 2.6.
+#export WAL2JSON_NUMERIC_AS_STRING=yes
 
 # ── Filters ───────────────────────────────────────────────────────────────────
 

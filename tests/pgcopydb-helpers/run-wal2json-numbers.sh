@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HELPERS="$(cd "$ROOT/.." && pwd)"
+HELPERS="$(cd "$ROOT/../../pgcopydb-helpers" && pwd)"
 OUTPUT="${OUTPUT_DIR:-$ROOT/output}"
 IMAGE_BASE="${IMAGE_BASE:-pgcopydb-helpers-w2j}"
 PG25_PORT="${PG25_PORT:-25432}"
@@ -47,22 +47,25 @@ load_fixture() {
     local port="$1"
     psql -h 127.0.0.1 -p "$port" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 ALTER ROLE postgres WITH REPLICATION;
-SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('bigids', 'smallids', 'target') AND pid <> pg_backend_pid();
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('bigids', 'smallids', 'precise', 'target') AND pid <> pg_backend_pid();
 DROP DATABASE IF EXISTS bigids;
 DROP DATABASE IF EXISTS smallids;
+DROP DATABASE IF EXISTS precise;
 DROP DATABASE IF EXISTS target;
 CREATE DATABASE bigids;
 CREATE DATABASE smallids;
+CREATE DATABASE precise;
 CREATE DATABASE target;
 SQL
     psql -h 127.0.0.1 -p "$port" -U postgres -d bigids -v ON_ERROR_STOP=1 -f "$ROOT/sql/init-big.sql"
     psql -h 127.0.0.1 -p "$port" -U postgres -d smallids -v ON_ERROR_STOP=1 -f "$ROOT/sql/init-small.sql"
+    psql -h 127.0.0.1 -p "$port" -U postgres -d precise -v ON_ERROR_STOP=1 -f "$ROOT/sql/init-small.sql" -f "$ROOT/sql/init-precise.sql"
     # Prove we did not ANALYZE: reltuples stays 0 / -1 on a never-analyzed heap.
     psql -h 127.0.0.1 -p "$port" -U postgres -d bigids -c "SELECT relname, reltuples FROM pg_class WHERE relname = 'orders';"
 }
 
 write_env() {
-    local home="$1" source_uri="$2" target_uri="$3" plugin="$4"
+    local home="$1" source_uri="$2" target_uri="$3" plugin="$4" extra="${5:-}"
     cat > "$home/.env" <<EOF
 export PGCOPYDB_SOURCE_PGURI='${source_uri}'
 export PGCOPYDB_TARGET_PGURI='${target_uri}'
@@ -72,6 +75,7 @@ export FILTER_FILE=~/filters.ini
 export TABLE_JOBS=1
 export INDEX_JOBS=1
 export SPLIT_TABLES_LARGER_THAN=0
+${extra}
 EOF
     chmod 600 "$home/.env"
     cp "$HELPERS/filters.ini" "$home/filters.ini"
@@ -159,15 +163,16 @@ load_fixture "$PG26_PORT"
 
 URI25_BIG="postgresql://postgres@127.0.0.1:${PG25_PORT}/bigids"
 URI25_SMALL="postgresql://postgres@127.0.0.1:${PG25_PORT}/smallids"
+URI25_PRECISE="postgresql://postgres@127.0.0.1:${PG25_PORT}/precise"
 URI25_TGT="postgresql://postgres@127.0.0.1:${PG25_PORT}/target"
 URI26_BIG="postgresql://postgres@127.0.0.1:${PG26_PORT}/bigids"
 URI26_TGT="postgresql://postgres@127.0.0.1:${PG26_PORT}/target"
 
 run_one() {
-    local name="$1" plugin="$2" src="$3" tgt="$4"
+    local name="$1" plugin="$2" src="$3" tgt="$4" extra="${5:-}"
     local home pre_rc mig_rc
     home=$(mktemp -d "/tmp/w2j-${name}.XXXXXX")
-    write_env "$home" "$src" "$tgt" "$plugin"
+    write_env "$home" "$src" "$tgt" "$plugin" "$extra"
     install_stubs "$home"
     echo ""
     echo "== scenario ${name} (HOME=$home plugin=$plugin) =="
@@ -178,7 +183,7 @@ run_one() {
         echo "  preflight exit ${pre_rc}"
         grep -E '\[(PASS|WARN|FAIL)\] wal2json numbers' "$OUTPUT/${name}-preflight.txt" || true
         echo "  run-migration exit ${mig_rc}"
-        grep -E 'ERROR: wal2json|WARN: source wal2json|WARN: wal2json probe skipped|wal2json check:|Plugin:|Publication:|not starting' \
+        grep -E 'ERROR: wal2json|WARN: wal2json|wal2json check:|Plugin:|Publication:|not starting' \
             "$OUTPUT/${name}-run-migration.txt" || true
         if [ -f "$OUTPUT/${name}-run-migration.txt.args" ]; then
             echo "  stub args: $(tr '\n' ' ' < "$OUTPUT/${name}-run-migration.txt.args")"
@@ -191,6 +196,21 @@ run_one A wal2json "$URI25_BIG" "$URI25_TGT"
 run_one B wal2json "$URI26_BIG" "$URI26_TGT"
 run_one C wal2json "$URI25_SMALL" "$URI25_TGT"
 run_one D pgoutput "$URI26_BIG" "$URI26_TGT"
+run_one E wal2json "$URI25_PRECISE" "$URI25_TGT"
+
+# F/G: an open transaction holding an xid makes the probe time out on wal2json 2.6.
+psql -h 127.0.0.1 -p "$PG26_PORT" -U postgres -d bigids -c "SELECT txid_current(), pg_sleep(600) /* w2j-holder */" >/dev/null 2>&1 &
+HOLDER=$!
+n=0
+until [ "$(psql -h 127.0.0.1 -p "$PG26_PORT" -U postgres -d postgres -Atc "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%w2j-holder%' AND backend_xid IS NOT NULL AND pid <> pg_backend_pid()")" = "1" ]; do
+    n=$((n + 1)); [ "$n" -lt 50 ] || { echo "ERROR: holder transaction did not start" >&2; exit 1; }
+    sleep 0.2
+done
+run_one F wal2json "$URI26_BIG" "$URI26_TGT" "export WAL2JSON_PROBE_TIMEOUT=2"
+run_one G wal2json "$URI26_BIG" "$URI26_TGT" "export WAL2JSON_PROBE_TIMEOUT=2
+export WAL2JSON_NUMERIC_AS_STRING=yes"
+psql -h 127.0.0.1 -p "$PG26_PORT" -U postgres -d postgres -Atc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%w2j-holder%' AND pid <> pg_backend_pid()" >/dev/null
+wait "$HOLDER" 2>/dev/null || true
 
 assert_exit() {
     local file="$1" want="$2" label="$3" got
@@ -239,6 +259,22 @@ assert_exit "$OUTPUT/D-run-migration.txt.exit" 0 "D run-migration"
 assert_grep "$OUTPUT/D-preflight.txt" '\[PASS\] wal2json numbers.*pgoutput' "D PASS"
 assert_grep "$OUTPUT/D-run-migration.txt" '^Publication: migration_pub' "D Publication"
 assert_no_grep "$OUTPUT/D-run-migration.txt.args" 'wal2json-numeric-as-string' "D no flag"
+
+assert_exit "$OUTPUT/E-preflight.txt.exit" 1 "E preflight"
+assert_exit "$OUTPUT/E-run-migration.txt.exit" 1 "E run-migration"
+assert_grep "$OUTPUT/E-preflight.txt" '\[FAIL\] wal2json numbers.*billing\.prices\.amount is numeric\(38,18\)' "E FAIL names the column"
+[ ! -f "$OUTPUT/E-run-migration.txt.args" ] || { echo "ASSERT FAIL E: copy started" >&2; exit 1; }
+
+assert_exit "$OUTPUT/F-preflight.txt.exit" 1 "F preflight"
+assert_exit "$OUTPUT/F-run-migration.txt.exit" 1 "F run-migration"
+assert_grep "$OUTPUT/F-run-migration.txt" 'timed out after 2s.*Oldest open transaction: pid [0-9]+' "F names the holder"
+assert_grep "$OUTPUT/F-run-migration.txt" 'WAL2JSON_NUMERIC_AS_STRING=yes \(2\.6\+\) or no' "F override hint"
+[ ! -f "$OUTPUT/F-run-migration.txt.args" ] || { echo "ASSERT FAIL F: copy started" >&2; exit 1; }
+
+assert_exit "$OUTPUT/G-preflight.txt.exit" 0 "G preflight"
+assert_exit "$OUTPUT/G-run-migration.txt.exit" 0 "G run-migration"
+assert_grep "$OUTPUT/G-preflight.txt" '\[WARN\] wal2json numbers.*WAL2JSON_NUMERIC_AS_STRING=yes' "G WARN"
+assert_grep "$OUTPUT/G-run-migration.txt.args" 'wal2json-numeric-as-string' "G keeps the flag"
 
 echo "== done. outputs in $OUTPUT =="
 cat "$OUTPUT/summary.txt"
