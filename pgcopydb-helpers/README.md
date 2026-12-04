@@ -434,6 +434,8 @@ Every tunable setting lives in `~/.env`. Change a value once and all scripts use
 | `INDEX_JOBS` | 6 | `--index-jobs` | Parallel index build workers |
 | `SPLIT_TABLES_LARGER_THAN` | 50GB | `--split-tables-larger-than` | Size above which a table is copied in parts |
 | `OUTPUT_PLUGIN` | pgoutput | `--plugin` | Logical decoding plugin for CDC |
+| `WAL2JSON_PROBE_TIMEOUT` | 60 (seconds) | — | wal2json only: how long the version probe waits for open transactions |
+| `WAL2JSON_PROBE_SKIP` | unset | — | wal2json only: `1` starts anyway after a probe timeout, full slots, or old wal2json with values above 2^53 |
 | `FILTER_FILE` | `~/filters.ini` | `--filter` | pgcopydb filter file |
 | `SLACK_WEBHOOK_URL` | unset | — | Webhook for `slack-migration-alerts.sh` |
 
@@ -450,6 +452,16 @@ Adjust `TABLE_JOBS` and `INDEX_JOBS` based on your instance size and database ch
 - pgcopydb builds a publication from the table list in `FILTER_FILE`, so the source server does the filtering. `pgcopydb stream cleanup` drops that publication.
 
 Set `OUTPUT_PLUGIN=wal2json` to use the previous plugin. `wal2json` and `test_decoding` remain supported, but `wal2json` must be installed on the source server.
+
+With `wal2json`, numbers above 2^53 (snowflake ids, for example) are rounded during CDC unless wal2json 2.6+ is asked for `numeric-data-types-as-string`. The snapshot copy is exact, so the damage only shows in rows replayed after it. `preflight-check.sh` check 18 (`wal2json numbers`) and `run-migration.sh` (before the copy) share `wal2json-probe.sh`:
+
+- `pgoutput`: PASS immediately. Numbers stay exact; `run-migration.sh` does not add `--wal2json-numeric-as-string` (pgoutput rejects it) and prints `Publication:` only for this plugin.
+- wal2json 2.6+: PASS. `run-migration.sh` adds `--wal2json-numeric-as-string` automatically. pgcopydb stores the setting in the slot file at the start of a run, so a resume cannot add it.
+- wal2json older than 2.6, no in-scope int8/numeric values above 2^53: WARN, exit 0. `run-migration.sh` WARNs to the log and runs without the flag. Upgrade before the data grows past 2^53.
+- wal2json older than 2.6, values above 2^53 found (exact min()/max() on btree-leading columns, including never-analyzed PKs; pg_stats for the rest; unindexed never-analyzed columns are skipped): FAIL. `run-migration.sh` stops before the copy with the same fix text. Upgrade Postgres to a version shipping wal2json 2.6+, or set `OUTPUT_PLUGIN=pgoutput`. To accept rounding anyway: `WAL2JSON_PROBE_SKIP=1` (logged); the flag is not added, because an old wal2json would reject it.
+- wal2json missing or not allowed: FAIL, never skippable.
+
+`WAL2JSON_PROBE_TIMEOUT` bounds the probe's slot creation, which waits for open transactions: whole seconds, default 60 (`60s` also works), `0` for no timeout. Any other value is rejected before any SQL runs, as a FAIL. If the probe cannot run because an open transaction outlasts the timeout or no replication slot is free, `preflight-check.sh` warns and `run-migration.sh` stops before the copy, since pgcopydb would hit the same wall; set `WAL2JSON_PROBE_SKIP=1` (exactly `1`; other values are ignored and the stop message names them) to start anyway, which warns and writes the skip and its reason to `migration.log`. No `REPLICATION`/`rds_replication` is a warning in both scripts. `run-migration.sh` writes the probe's result line to `migration.log` whenever the run goes ahead. The resume scripts warn when a wal2json run started without the flag.
 
 Do not change `OUTPUT_PLUGIN` in the middle of a migration. A resume must use the same plugin as the original run.
 
@@ -520,6 +532,7 @@ sqlite3 ~/migration_*/schema/filter.db "SELECT COUNT(*) FROM s_depend;"
 | `fix-replica-identity.sh` | Prepare | Set REPLICA IDENTITY FULL on tables without primary keys |
 | `filters.ini` | Prepare | pgcopydb filter configuration |
 | `filters-lib.sh` | Prepare | Shared `filters.ini` parser sourced by `preflight-check.sh` and `verify-migration.sh` (not run directly) |
+| `wal2json-probe.sh` | Prepare | Shared wal2json 2.6+ probe and in-scope bigint/numeric scan, sourced by `preflight-check.sh` and `run-migration.sh` (not run directly) |
 | `run-migration.sh` | Migrate | Start a pgcopydb clone --follow migration |
 | `start-migration-screen.sh` | Migrate | Run the migration in a detached screen session. |
 | `check-migration-status.sh` | Monitor | Migration progress dashboard |

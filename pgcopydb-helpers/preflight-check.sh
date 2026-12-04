@@ -19,6 +19,8 @@ set -euo pipefail
 # no prerequisites, and everything below can rely on the helpers being present.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/filters-lib.sh"
+# wal2json_probe / wal2json_large_numbers (check 18) are shared with run-migration.sh.
+source "$SCRIPT_DIR/wal2json-probe.sh"
 
 # --- Load environment ---
 if [ ! -f ~/.env ]; then
@@ -356,6 +358,49 @@ if [ -n "$PGCOPYDB_BIN" ] && [ -x "$PGCOPYDB_BIN" ]; then
     pass "pgcopydb binary" "$PGCOPYDB_BIN"
 else
     fail "pgcopydb binary" "not found on PATH or under /usr/lib/postgresql/*/bin/"
+fi
+
+# 18. wal2json numbers
+# pgoutput: numbers stay exact (no probe). wal2json 2.6+: run-migration.sh adds
+# --wal2json-numeric-as-string. Older wal2json: FAIL if in-scope int8/numeric
+# values exceed 2^53, WARN if none do. Missing/disallowed wal2json stays a FAIL.
+# shortcut: unindexed columns that have never been analyzed are missed; indexed
+# columns (PKs) are exact min()/max() even without ANALYZE.
+if [ "${OUTPUT_PLUGIN:-pgoutput}" != "wal2json" ]; then
+    pass "wal2json numbers" "${OUTPUT_PLUGIN:-pgoutput} — numbers stay exact"
+else
+    W2J=$(wal2json_probe "$PGCOPYDB_SOURCE_PGURI")
+    W2J_STATUS=${W2J%%|*}; W2J_KIND=${W2J#*|}; W2J_KIND=${W2J_KIND%%|*}
+    W2J_DETAIL=${W2J#*|}; W2J_DETAIL=${W2J_DETAIL#*|}
+    case "$W2J_STATUS|$W2J_KIND" in
+        PASS\|*)
+            pass "wal2json numbers" "wal2json 2.6+ — run-migration.sh adds --wal2json-numeric-as-string automatically; large ids will stay exact"
+            ;;
+        FAIL\|old_version)
+            BIG=$(wal2json_large_numbers "$PGCOPYDB_SOURCE_PGURI" "$_schema_where" "$_table_filter")
+            if [[ "$BIG" == ERROR* ]]; then
+                fail "wal2json numbers" "could not scan in-scope bigint/numeric columns (${BIG#ERROR|}) and source wal2json < 2.6"
+            else
+                BIG_COUNT=${BIG%%|*}
+                BIG_REST=${BIG#*|}
+                BIG_EXAMPLE=${BIG_REST%%|*}
+                BIG_MAX=${BIG_REST#*|}
+                if [ "${BIG_COUNT:-0}" -gt 0 ]; then
+                    W2J_FAIL_TEXT=$(wal2json_old_with_big_text "$BIG_EXAMPLE" "$BIG_MAX")
+                    fail "wal2json numbers" "${W2J_FAIL_TEXT%%$'\n'*}"
+                    printf '%s\n' "${W2J_FAIL_TEXT#*$'\n'}"
+                else
+                    warn "wal2json numbers" "source wal2json is older than 2.6, but no bigint/numeric values above 2^53 in scope — safe to migrate as is (upgrade before your data grows past 2^53)"
+                fi
+            fi
+            ;;
+        FAIL\|*)
+            fail "wal2json numbers" "$W2J_DETAIL"
+            ;;
+        *)
+            warn "wal2json numbers" "$W2J_DETAIL"
+            ;;
+    esac
 fi
 
 # ── Summary ────────────────────────────────────────────────────────

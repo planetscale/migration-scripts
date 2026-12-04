@@ -72,6 +72,11 @@ TABLE_JOBS="${TABLE_JOBS:-8}"
 INDEX_JOBS="${INDEX_JOBS:-6}"
 SPLIT_TABLES_LARGER_THAN="${SPLIT_TABLES_LARGER_THAN:-50GB}"
 OUTPUT_PLUGIN="${OUTPUT_PLUGIN:-pgoutput}"
+PLUGIN_ARGS=(--plugin "$OUTPUT_PLUGIN")
+# pgcopydb only accepts --publication with pgoutput; with wal2json it exits at startup.
+if [ "$OUTPUT_PLUGIN" = "pgoutput" ]; then
+    PLUGIN_ARGS+=(--publication "$PUBLICATION_NAME")
+fi
 
 
 cd "$MIGRATION_DIR"
@@ -87,6 +92,14 @@ fi
 # Back up SQLite catalog before resume
 cp "$MIGRATION_DIR/schema/source.db" "$MIGRATION_DIR/schema/source.db.bak.$(date +%Y%m%d-%H%M%S)"
 
+# Line 5 of the slot file is --wal2json-numeric-as-string. A resume reuses it and ignores the flag.
+if [ "$OUTPUT_PLUGIN" = "wal2json" ] && [ "$(sed -n 5p "$MIGRATION_DIR/cdc/slot" 2>/dev/null)" = "false" ]; then
+    {
+        echo "WARN: this run started without --wal2json-numeric-as-string, and a resume cannot add it."
+        echo "WARN: bigints above 2^53 are rounded during CDC. Start a fresh run if any column holds them."
+    } | tee -a "$LOGFILE" >&2
+fi
+
 {
     echo ""
     echo "=========================================="
@@ -99,8 +112,7 @@ cp "$MIGRATION_DIR/schema/source.db" "$MIGRATION_DIR/schema/source.db.bak.$(date
 
     "$PGCOPYDB_BIN" clone \
         --follow \
-        --plugin "$OUTPUT_PLUGIN" \
-        --publication "$PUBLICATION_NAME" \
+        "${PLUGIN_ARGS[@]}" \
         --resume \
         --not-consistent \
         --verbose \
