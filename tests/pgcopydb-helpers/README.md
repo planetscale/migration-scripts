@@ -13,5 +13,8 @@ Lab harness for check 18 (`wal2json numbers`) and the `run-migration.sh` backsto
 | E | wal2json | 2.5 | small ids plus a `numeric(38,18)` column | preflight FAIL naming the column, run-migration stops before copy |
 | F | wal2json | 2.6+ | big ids, an open transaction makes the probe time out | preflight FAIL, run-migration stops before copy (fails closed) |
 | G | wal2json | 2.6+ | as F, with `WAL2JSON_NUMERIC_AS_STRING=yes` | preflight WARN, pgcopydb args keep `--wal2json-numeric-as-string` |
+| H | wal2json | 2.5, probe times out | big ids, `WAL2JSON_NUMERIC_AS_STRING=no` | preflight FAIL naming the column, run-migration stops before copy |
+| I | wal2json | 2.5, probe times out | small ids, `WAL2JSON_NUMERIC_AS_STRING=no` | preflight WARN, runs without the flag |
+| J | wal2json | 2.5, probe times out | big ids, table locked so the scan fails, `=no` | preflight FAIL, run-migration stops before copy |
 
 Outputs land in `output/`, which is not committed. pgcopydb is stubbed (echoes its args) unless a real `pgcopydb` is already on PATH.

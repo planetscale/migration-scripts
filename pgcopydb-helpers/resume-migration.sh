@@ -92,12 +92,25 @@ fi
 # Back up SQLite catalog before resume
 cp "$MIGRATION_DIR/schema/source.db" "$MIGRATION_DIR/schema/source.db.bak.$(date +%Y%m%d-%H%M%S)"
 
-# Line 5 of the slot file is --wal2json-numeric-as-string. A resume reuses it and ignores the flag.
-if [ "$OUTPUT_PLUGIN" = "wal2json" ] && [ "$(sed -n 5p "$MIGRATION_DIR/cdc/slot" 2>/dev/null)" = "false" ]; then
-    {
-        echo "WARN: this run started without --wal2json-numeric-as-string, and a resume cannot add it."
-        echo "WARN: bigints above 2^53 and numerics wider than 15 digits are rounded during CDC. Start a fresh run if any column holds them."
-    } | tee -a "$LOGFILE" >&2
+# A resume keeps the run's --wal2json-numeric-as-string setting: catalog on newer pgcopydb, cdc/slot line 5 on 0.20.0.
+if [ "$OUTPUT_PLUGIN" = "wal2json" ]; then
+    W2J_FLAG=""
+    if command -v sqlite3 >/dev/null 2>&1 && [ -f "$MIGRATION_DIR/schema/source.db" ]; then
+        W2J_FLAG=$(sqlite3 -readonly "$MIGRATION_DIR/schema/source.db" "SELECT wal2json_numeric_as_string FROM replication_slot WHERE id = 1" 2>/dev/null || true)
+    fi
+    if [ -z "$W2J_FLAG" ] && [ -f "$MIGRATION_DIR/cdc/slot" ]; then
+        W2J_FLAG=$(sed -n 5p "$MIGRATION_DIR/cdc/slot")
+    fi
+    case "$W2J_FLAG" in
+        1|true) ;;
+        0|false)
+            {
+                echo "WARN: this run started without --wal2json-numeric-as-string, and a resume cannot add it."
+                echo "WARN: bigints above 2^53 and numerics wider than 15 digits are rounded during CDC. Start a fresh run if any column holds them."
+            } | tee -a "$LOGFILE" >&2 ;;
+        *)
+            echo "WARN: could not read whether this run started with --wal2json-numeric-as-string (no replication_slot row in schema/source.db, no cdc/slot). If it did not, CDC rounds bigints above 2^53." | tee -a "$LOGFILE" >&2 ;;
+    esac
 fi
 
 {

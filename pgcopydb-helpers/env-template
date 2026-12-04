@@ -55,7 +55,8 @@ export PUBLICATION_NAME=migration_pub
 # (timeout, no free slot, no privilege, any other error), or when old wal2json would round
 # in-scope columns. Answer for it here, and the answer is logged to migration.log:
 #   yes  the source's wal2json is 2.6+: add --wal2json-numeric-as-string
-#   no   run without the flag and accept rounding
+#   no   run without the flag: accepts rounding on old wal2json; with an unknown version
+#        it still stops if an in-scope column would round
 # Leave unset to let the probe decide. It never overrides wal2json missing or not allowed,
 # and yes is refused when the probe shows wal2json older than 2.6.
 #export WAL2JSON_NUMERIC_AS_STRING=yes

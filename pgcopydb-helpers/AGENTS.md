@@ -206,7 +206,7 @@ In `run-migration.sh`, the lines for a run that goes ahead are printed once, fro
 | `FAIL\|old_version`, nothing CDC would round | wal2json older than 2.6 | `WARN\|noflag` | `FAIL\|stop` (yes contradicts the probe) | `WARN\|noflag` |
 | `FAIL\|old_version`, columns CDC would round, or the scan failed | wal2json older than 2.6 | `FAIL\|stop`, names one column | `FAIL\|stop` | `WARN\|noflag`, accepts rounding |
 | `FAIL\|not_installed`, `FAIL\|not_allowed`, `FAIL\|bad_timeout` | wal2json missing or disallowed, or a bad `WAL2JSON_PROBE_TIMEOUT` | `FAIL\|stop` | `FAIL\|stop` | `FAIL\|stop` |
-| `WARN\|timeout`, `WARN\|slots_full`, `WARN\|no_privilege`, `WARN\|error` | the version is unknown | `FAIL\|stop` (fails closed) | `WARN\|flag` | `WARN\|noflag`, accepts rounding |
+| `WARN\|timeout`, `WARN\|slots_full`, `WARN\|no_privilege`, `WARN\|error` | the version is unknown | `FAIL\|stop` (fails closed) | `WARN\|flag` | runs the column scan: `WARN\|noflag` if nothing would round, `FAIL\|stop` if a column would or the scan failed |
 
 Docker scenarios for this table live in `tests/pgcopydb-helpers/` at the repo root, not here, because the templates copy `pgcopydb-helpers/*` onto every migration instance.
 
@@ -638,7 +638,7 @@ Every tunable is set once in `~/.env` and picked up by every script that uses it
 
 `wal2json` and `test_decoding` remain supported. Set `OUTPUT_PLUGIN=wal2json` to use the previous plugin; the source server must have the `wal2json` extension installed.
 
-With `wal2json`, `run-migration.sh` adds `--wal2json-numeric-as-string` only when the source wal2json is 2.6+, or when `WAL2JSON_NUMERIC_AS_STRING=yes` answers a probe that could not tell. Without it, bigints above 2^53 and numerics wider than 15 digits are rounded during CDC (pgcopydb parses JSON numbers as doubles), while the snapshot copy stays exact. The setting is fixed in the slot file when the run starts; a resume ignores the flag, so a run started without it needs a fresh start. Older wal2json WARNs and runs without the flag when CDC would round nothing in scope, and stops when it would (values above 2^53, or numeric wider than 15 digits) unless `WAL2JSON_NUMERIC_AS_STRING=no`. If the probe can't tell the version, the run stops unless `WAL2JSON_NUMERIC_AS_STRING` is `yes` or `no`. See `wal2json-probe.sh`.
+With `wal2json`, `run-migration.sh` adds `--wal2json-numeric-as-string` only when the source wal2json is 2.6+, or when `WAL2JSON_NUMERIC_AS_STRING=yes` answers a probe that could not tell. Without it, bigints above 2^53 and numerics wider than 15 digits are rounded during CDC (pgcopydb parses JSON numbers as doubles), while the snapshot copy stays exact. The setting is fixed when the run starts (`replication_slot.wal2json_numeric_as_string` in `schema/source.db` on newer pgcopydb, line 5 of `cdc/slot` on 0.20.0); the resume scripts read it there and WARN if it is off or unreadable; a resume ignores the flag, so a run started without it needs a fresh start. Older wal2json WARNs and runs without the flag when CDC would round nothing in scope, and stops when it would (values above 2^53, or numeric wider than 15 digits) unless `WAL2JSON_NUMERIC_AS_STRING=no`. If the probe can't tell the version, the run stops unless `WAL2JSON_NUMERIC_AS_STRING=yes`, or `=no` and the column scan finds nothing CDC would round. See `wal2json-probe.sh`.
 
 `OUTPUT_PLUGIN` and `SPLIT_TABLES_LARGER_THAN` must not change between a run and its resume. pgcopydb requires catalog consistency.
 

@@ -59,9 +59,23 @@ wal2json_numbers_check() {
             # timeout, full slots, no privilege, any other error: the version is unknown, so fail closed.
             case "$ov" in
                 yes) echo "WARN|flag|$detail. WAL2JSON_NUMERIC_AS_STRING=yes, so the flag is added. If the source's wal2json is older than 2.6, CDC stops at the first START_REPLICATION after the copy" ;;
-                no)  echo "WARN|noflag|$detail. WAL2JSON_NUMERIC_AS_STRING=no, so the run starts without the flag and accepts rounding of values above 2^53 or wider than 15 digits" ;;
+                no)
+                    # Version unknown: only run without the flag if nothing in scope would round.
+                    big=$(wal2json_large_numbers "$uri" "$schema_where" "$table_filter")
+                    if [[ "$big" == ERROR* ]]; then
+                        echo "FAIL|stop|$detail. WAL2JSON_NUMERIC_AS_STRING=no, but the column scan failed (${big#ERROR|}), so rounding can't be ruled out"
+                        echo "         Fix the cause and rerun, or set WAL2JSON_NUMERIC_AS_STRING=yes if the source's wal2json is 2.6+"
+                        return 0
+                    fi
+                    count=${big%%|*}; rest=${big#*|}; qual=${rest%%|*}; reason=${rest#*|}
+                    if [ "${count:-0}" -eq 0 ]; then
+                        echo "WARN|noflag|$detail. WAL2JSON_NUMERIC_AS_STRING=no and no in-scope bigint/numeric value above 2^53 or numeric wider than 15 digits was seen, so the run starts without the flag"
+                    else
+                        echo "FAIL|stop|$detail. WAL2JSON_NUMERIC_AS_STRING=no, but $count column(s) CDC would round without the flag (e.g. $qual $reason)"
+                        echo "         Set WAL2JSON_NUMERIC_AS_STRING=yes if the source's wal2json is 2.6+, or fix the probe cause and rerun"
+                    fi ;;
                 *)   echo "FAIL|stop|$detail"
-                     echo "         Fix the cause and rerun. If you know the source's wal2json version, set WAL2JSON_NUMERIC_AS_STRING=yes (2.6+) or no (older; accepts rounding)" ;;
+                     echo "         Fix the cause and rerun. If you know the source's wal2json version, set WAL2JSON_NUMERIC_AS_STRING=yes (2.6+) or no (older; runs only if no in-scope column would round)" ;;
             esac ;;
     esac
     return 0

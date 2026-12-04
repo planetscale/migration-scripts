@@ -435,7 +435,7 @@ Every tunable setting lives in `~/.env`. Change a value once and all scripts use
 | `SPLIT_TABLES_LARGER_THAN` | 50GB | `--split-tables-larger-than` | Size above which a table is copied in parts |
 | `OUTPUT_PLUGIN` | pgoutput | `--plugin` | Logical decoding plugin for CDC |
 | `WAL2JSON_PROBE_TIMEOUT` | 60 (seconds) | — | wal2json only: how long the version probe waits for open transactions |
-| `WAL2JSON_NUMERIC_AS_STRING` | unset | `--wal2json-numeric-as-string` | wal2json only: `yes` or `no` when the probe can't tell the wal2json version; `no` also accepts rounding on old wal2json |
+| `WAL2JSON_NUMERIC_AS_STRING` | unset | `--wal2json-numeric-as-string` | wal2json only: `yes` or `no` when the probe can't tell the wal2json version; with an unknown version `no` still stops if an in-scope column would round, on old wal2json it accepts rounding |
 | `FILTER_FILE` | `~/filters.ini` | `--filter` | pgcopydb filter file |
 | `SLACK_WEBHOOK_URL` | unset | — | Webhook for `slack-migration-alerts.sh` |
 
@@ -466,11 +466,11 @@ With `wal2json`, pgcopydb parses each number in the change stream into a double.
 | wal2json missing or not in `output_plugin_libraries` | FAIL | stops before the copy |
 | the probe can't tell (timeout, no free slot, no privilege, other error) | FAIL | stops before the copy |
 
-`WAL2JSON_NUMERIC_AS_STRING` is the operator's answer when the probe has none. `yes` says the source runs wal2json 2.6+, so the flag is added; if that is wrong, CDC stops at the first `START_REPLICATION` after the copy instead of rounding silently. `no` starts without the flag and accepts rounding, including on old wal2json with columns CDC would round. Both turn the stop into a WARN that is written to `migration.log`. Neither overrides a missing or disallowed wal2json, and `yes` is refused when the probe shows wal2json older than 2.6.
+`WAL2JSON_NUMERIC_AS_STRING` is the operator's answer when the probe has none. `yes` says the source runs wal2json 2.6+, so the flag is added; if that is wrong, CDC stops at the first `START_REPLICATION` after the copy instead of rounding silently. `no` starts without the flag: on old wal2json it accepts rounding; when the version is unknown it first runs the column scan and still stops if a column would round or the scan fails. Both turn the stop into a WARN that is written to `migration.log`. Neither overrides a missing or disallowed wal2json, and `yes` is refused when the probe shows wal2json older than 2.6.
 
 `WAL2JSON_PROBE_TIMEOUT` bounds the probe's slot creation, which waits for open transactions: whole seconds, default 60 (`60s` also works), `0` for no timeout. Any other value is a FAIL before any SQL runs. A timeout names the oldest open transaction the role can see; without `pg_read_all_stats`, other roles' sessions are hidden. On a standby, slot creation waits for the primary to log a running-transactions snapshot, so the message suggests `SELECT pg_log_standby_snapshot();` on the primary.
 
-pgcopydb stores the numeric setting in the slot file when a run starts, so a resume cannot add it. The resume scripts warn when a wal2json run started without the flag.
+pgcopydb stores the numeric setting when a run starts (the `replication_slot` catalog table in `schema/source.db` on newer pgcopydb, line 5 of `cdc/slot` on 0.20.0), so a resume cannot add it. The resume scripts warn when a wal2json run started without the flag.
 
 Do not change `OUTPUT_PLUGIN` in the middle of a migration. A resume must use the same plugin as the original run.
 

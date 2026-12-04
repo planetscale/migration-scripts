@@ -212,6 +212,31 @@ export WAL2JSON_NUMERIC_AS_STRING=yes"
 psql -h 127.0.0.1 -p "$PG26_PORT" -U postgres -d postgres -Atc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%w2j-holder%' AND pid <> pg_backend_pid()" >/dev/null
 wait "$HOLDER" 2>/dev/null || true
 
+# H/I/J: probe times out on wal2json 2.5 (version unknown) with WAL2JSON_NUMERIC_AS_STRING=no, so the scan decides.
+hold_25() { # $1 db  $2 SQL run inside the held transaction
+    psql -h 127.0.0.1 -p "$PG25_PORT" -U postgres -d "$1" -c "BEGIN; SELECT txid_current(); $2 SELECT pg_sleep(600) /* w2j-holder25 */; COMMIT;" >/dev/null 2>&1 &
+    HOLDER=$!
+    n=0
+    until [ "$(psql -h 127.0.0.1 -p "$PG25_PORT" -U postgres -d postgres -Atc "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%w2j-holder25%' AND backend_xid IS NOT NULL AND pid <> pg_backend_pid()")" = "1" ]; do
+        n=$((n + 1)); [ "$n" -lt 50 ] || { echo "ERROR: holder transaction did not start" >&2; exit 1; }
+        sleep 0.2
+    done
+}
+unhold_25() {
+    psql -h 127.0.0.1 -p "$PG25_PORT" -U postgres -d postgres -Atc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%w2j-holder25%' AND pid <> pg_backend_pid()" >/dev/null
+    wait "$HOLDER" 2>/dev/null || true
+}
+NO_TIMEOUT="export WAL2JSON_PROBE_TIMEOUT=2
+export WAL2JSON_NUMERIC_AS_STRING=no"
+hold_25 postgres ""
+run_one H wal2json "$URI25_BIG" "$URI25_TGT" "$NO_TIMEOUT"
+run_one I wal2json "$URI25_SMALL" "$URI25_TGT" "$NO_TIMEOUT"
+unhold_25
+# J: the holder also locks the table, so the column scan hits its lock_timeout.
+hold_25 bigids "LOCK TABLE billing.orders IN ACCESS EXCLUSIVE MODE;"
+run_one J wal2json "$URI25_BIG" "$URI25_TGT" "$NO_TIMEOUT"
+unhold_25
+
 assert_exit() {
     local file="$1" want="$2" label="$3" got
     got=$(cat "$file")
@@ -275,6 +300,21 @@ assert_exit "$OUTPUT/G-preflight.txt.exit" 0 "G preflight"
 assert_exit "$OUTPUT/G-run-migration.txt.exit" 0 "G run-migration"
 assert_grep "$OUTPUT/G-preflight.txt" '\[WARN\] wal2json numbers.*WAL2JSON_NUMERIC_AS_STRING=yes' "G WARN"
 assert_grep "$OUTPUT/G-run-migration.txt.args" 'wal2json-numeric-as-string' "G keeps the flag"
+
+assert_exit "$OUTPUT/H-preflight.txt.exit" 1 "H preflight"
+assert_exit "$OUTPUT/H-run-migration.txt.exit" 1 "H run-migration"
+assert_grep "$OUTPUT/H-preflight.txt" '\[FAIL\] wal2json numbers.*timed out.*WAL2JSON_NUMERIC_AS_STRING=no, but 1 column.*billing\.orders\.id' "H FAIL names the column"
+[ ! -f "$OUTPUT/H-run-migration.txt.args" ] || { echo "ASSERT FAIL H: copy started" >&2; exit 1; }
+
+assert_exit "$OUTPUT/I-preflight.txt.exit" 0 "I preflight"
+assert_exit "$OUTPUT/I-run-migration.txt.exit" 0 "I run-migration"
+assert_grep "$OUTPUT/I-preflight.txt" '\[WARN\] wal2json numbers.*timed out.*WAL2JSON_NUMERIC_AS_STRING=no and no in-scope' "I WARN"
+assert_no_grep "$OUTPUT/I-run-migration.txt.args" 'wal2json-numeric-as-string' "I no flag"
+
+assert_exit "$OUTPUT/J-preflight.txt.exit" 1 "J preflight"
+assert_exit "$OUTPUT/J-run-migration.txt.exit" 1 "J run-migration"
+assert_grep "$OUTPUT/J-run-migration.txt" 'WAL2JSON_NUMERIC_AS_STRING=no, but the column scan failed' "J scan error FAIL"
+[ ! -f "$OUTPUT/J-run-migration.txt.args" ] || { echo "ASSERT FAIL J: copy started" >&2; exit 1; }
 
 echo "== done. outputs in $OUTPUT =="
 cat "$OUTPUT/summary.txt"
