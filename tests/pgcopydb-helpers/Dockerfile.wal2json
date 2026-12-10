@@ -1,0 +1,12 @@
+# Postgres with a specific wal2json tag, wal_level=logical, autovacuum off
+# (so the bigint fixture is never ANALYZE'd; the index probe must still catch it).
+FROM postgres:16-bookworm
+ARG WAL2JSON_TAG=wal2json_2_5
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git build-essential postgresql-server-dev-16 \
+    && git clone --depth 1 --branch "${WAL2JSON_TAG}" https://github.com/eulerto/wal2json.git /usr/src/wal2json \
+    && make -C /usr/src/wal2json USE_PGXS=1 \
+    && make -C /usr/src/wal2json USE_PGXS=1 install \
+    && apt-get purge -y --auto-remove git build-essential postgresql-server-dev-16 \
+    && rm -rf /usr/src/wal2json /var/lib/apt/lists/*
+CMD ["postgres", "-c", "wal_level=logical", "-c", "autovacuum=off", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10", "-c", "output_plugin_libraries=wal2json,pgoutput,test_decoding"]
