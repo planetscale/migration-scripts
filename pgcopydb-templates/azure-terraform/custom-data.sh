@@ -106,7 +106,16 @@ ldconfig
 # Install Azure CLI
 # =============================================================================
 echo "Installing Azure CLI..."
-curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+install_azure_cli() {
+  local AZURE_CLI_VERSION=2.94.1
+  wget --quiet -O /tmp/microsoft.asc https://packages.microsoft.com/keys/microsoft.asc || return 1
+  [ "$(gpg --show-keys --with-colons /tmp/microsoft.asc | awk -F: '$1 == "pub" { p = 1 } p && $1 == "fpr" { print $10; p = 0 }')" = BC528686B50D79E339D3721CEB3E94ADBE1229CF ] || return 1
+  gpg --dearmor -o /usr/share/keyrings/microsoft.gpg /tmp/microsoft.asc || return 1
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/azure-cli/ $(lsb_release -cs) main" > /etc/apt/sources.list.d/azure-cli.list || return 1
+  apt-get update || return 1
+  apt-get install -y "azure-cli=${AZURE_CLI_VERSION}-1~$(lsb_release -cs)"
+}
+install_azure_cli || echo "WARN: Azure CLI install failed" >&2
 
 # =============================================================================
 # System Configuration
