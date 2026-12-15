@@ -116,6 +116,52 @@ These exclusions are silent — no per-object "skipped" accounting. Objects that
 
 ---
 
+#### `compare-db-size.sh`
+
+Compares the on-disk size of the source and target databases and shows where the difference comes from. The default run reads only catalogs, statistics views and file sizes (`pg_relation_size`). It does not read table data.
+
+```bash
+~/compare-db-size.sh
+~/compare-db-size.sh --top 50 --pgstattuple 10 --sample-compression 5
+```
+
+**Report sections:**
+1. **Size by category:** `pg_database_size` split into in-scope heap, FSM + VM, TOAST, and indexes. The other categories are out-of-filter-scope relations, system catalogs, large objects, sequences, temp relations, and files outside relations. The section ends with the categories ranked by their share of the delta.
+2. **Cluster storage outside the database:** all databases, the `pg_wal` directory, and WAL held by each replication slot.
+3. **Top tables by size delta:** heap, TOAST and index ratios per table, with findings. A finding is one of: heap bloat, row-estimate mismatch, fewer indexes, fillfactor or persistence difference, or a high dead-tuple percentage.
+4. **Dead tuples:** top tables per side by `n_dead_tup`, with the last vacuum date.
+5. **Indexes:** size delta for indexes on both sides, indexes on one side only, and invalid indexes.
+6. **Storage parameters:** tables and indexes whose `reloptions` or persistence differ.
+7. **TOAST compression:** `default_toast_compression` on each side, and columns whose `attstorage` or `attcompression` differ.
+
+**Options:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--top <n>` | 25 | Rows per list |
+| `--filters <path>` | `FILTER_FILE` from `~/.env`, or `~/filters.ini` | filters.ini that sets the scope. If the file is absent, all objects are in scope |
+| `--statement-timeout <s>` | 300 | Per-query timeout in seconds |
+| `--pgstattuple <n>` | 0 | Run `pgstattuple_approx()` on both sides for the n tables with the largest heap delta. Needs the `pgstattuple` extension and `pg_stat_scan_tables` |
+| `--sample-compression <n>` | 0 | Sample `pg_column_compression()` and `pg_column_size()` on both sides for the n tables with the most TOAST on the source. Needs PostgreSQL 14 or later on both sides |
+| `--sample-rows <n>` | 10000 | Row limit per table for `--sample-compression` |
+
+**Interpreting the report:**
+- A heap ratio above 1 with matching row estimates means free space or dead tuples on the source. COPY writes compact pages on the target. Use `--pgstattuple` to measure the free space.
+- An index ratio near 2 with the same index set is typical B-tree bloat on the source. A new build on the target packs the leaf pages.
+- A TOAST difference with a `default_toast_compression` difference comes from the compression method. COPY compresses each value again with the target method. `--sample-compression` shows the method of the stored values. The column setting alone does not show this method.
+- If the target is larger, look for dead tuples from CDC apply, a lower fillfactor, or `lz4` values that compress less than `pglz` values.
+- Row estimates come from `pg_class.reltuples`. Run `ANALYZE` on both sides for accurate estimates. `-1` means the table was never analyzed.
+
+**Load:** `--pgstattuple` reads every heap page that the visibility map does not mark all-visible. `--sample-compression` uses `TABLESAMPLE SYSTEM` with a `LIMIT`, so it reads a small number of pages. Both options are off by default.
+
+**Exit codes:** `0` = report complete, `1` = configuration error, `3` = a required query failed (the cause is printed). Failures in the optional sections (WAL, slots, pgstattuple, sampling) print a warning and do not stop the run.
+
+**Requires:** `PGCOPYDB_SOURCE_PGURI`, `PGCOPYDB_TARGET_PGURI`
+
+**Read-only** — connects with `default_transaction_read_only=on`, a statement timeout, and a 10-second lock timeout. `pg_relation_size` takes an `AccessShareLock`, so a long `ACCESS EXCLUSIVE` lock on a table causes the run to stop with exit code `3`.
+
+---
+
 #### `preflight-check.sh`
 
 Validates all migration prerequisites before starting `pgcopydb clone --follow`. Checks source, target, and migration instance, reporting PASS/WARN/FAIL for each item.
@@ -189,7 +235,7 @@ trigger_to_skip
 
 #### `filters-lib.sh`
 
-Shared Bash library that parses `~/filters.ini` and turns the active filter into SQL scope fragments. **Sourced, not executed** — it defines functions and has no standalone behavior. `preflight-check.sh` and `verify-migration.sh` both source it (via `source "$SCRIPT_DIR/filters-lib.sh"`), so they interpret the filter identically: preflight scopes its per-schema permission checks to what *will* migrate, and verify scopes its source-vs-target comparison to what *was* migrated.
+Shared Bash library that parses `~/filters.ini` and turns the active filter into SQL scope fragments. **Sourced, not executed** — it defines functions and has no standalone behavior. `preflight-check.sh`, `verify-migration.sh` and `compare-db-size.sh` source it (via `source "$SCRIPT_DIR/filters-lib.sh"`), so they interpret the filter identically: preflight scopes its per-schema permission checks to what *will* migrate, and verify scopes its source-vs-target comparison to what *was* migrated.
 
 **Key functions:** `parse_filters_ini <path>` (populates `FILTER_*` arrays from `[exclude-schema]`, `[exclude-table]`, `[include-only-schema]`, `[include-only-table]`, `[exclude-extension]`; `[exclude-event-trigger]` is recognised but needs no scoping, and any other section lands in `FILTER_UNKNOWN_SECTIONS`), `filter_scope_mode` (precedence: `include-only-table` > `include-only-schema` > `exclude-schema` > `all`), `schema_clause <col>` / `table_clause <schema-col> <rel-col>` / `extension_clause <col>` (emit `AND ... IN/NOT IN (...)` fragments for any catalog column), `filter_scope_describe` (header summary), `filter_conflicts` (pgcopydb-disallowed section combinations), and `filter_unknown_sections` (sections the library does not model).
 
