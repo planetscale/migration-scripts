@@ -1,6 +1,7 @@
 set -e -x
 
 BUCARDO_VERSION="5.6.0"
+BUCARDO_SHA256="80ec23d2f362f41bb2cf6ab18bb3d21882a7457eb1784130135152f1786fdf01"
 
 echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -c -s)-pgdg main" |
 sudo tee "/etc/apt/sources.list.d/pgdg.list"
@@ -13,13 +14,14 @@ sudo apt-get -y install "libdbd-pg-perl" "libdbix-safe-perl" "libpod-parser-perl
 if ! which "bucardo"
 then
     if [ ! -f "$TMP/bucardo-$BUCARDO_VERSION.tar.gz" ]
-    then curl -L -o "$TMP/bucardo-$BUCARDO_VERSION.tar.gz" "https://github.com/bucardo/bucardo/archive/$BUCARDO_VERSION.tar.gz"
+    then curl -L -S -f -s -o "$TMP/bucardo-$BUCARDO_VERSION.tar.gz" "https://bucardo.org/downloads/Bucardo-$BUCARDO_VERSION.tar.gz"
     fi
-    if [ ! -d "$TMP/bucardo-$BUCARDO_VERSION" ]
+    echo "$BUCARDO_SHA256  $TMP/bucardo-$BUCARDO_VERSION.tar.gz" | sha256sum -c -
+    if [ ! -d "$TMP/Bucardo-$BUCARDO_VERSION" ]
     then tar -C "$TMP" -f "$TMP/bucardo-$BUCARDO_VERSION.tar.gz" -x
     fi
     (
-        cd "$TMP/bucardo-$BUCARDO_VERSION"
+        cd "$TMP/Bucardo-$BUCARDO_VERSION"
         perl "Makefile.PL"
         make
         sudo make install
