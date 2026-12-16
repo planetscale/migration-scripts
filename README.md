@@ -1,6 +1,6 @@
 # Migration scripts for moving into PlanetScale
 
-Use these scripts to migrate a Postgres database to PlanetScale for Postgres or Vitess/MySQL.
+Use these scripts to migrate a Postgres database to PlanetScale for Postgres, Neki (PlanetScale's sharded Postgres) or Vitess/MySQL.
 
 ## [Postgres to PlanetScale via pgcopydb](./pgcopydb-helpers)
 
@@ -11,6 +11,10 @@ Pair with the [pgcopydb instance templates](./pgcopydb-templates) to provision a
 ## [Postgres directly to PlanetScale for Postgres](./postgres-direct)
 
 This direct migration uses logical replication and, optionally, a proxy which can manage connections and sequences for a zero-downtime migration.
+
+## [Postgres to Neki: source preflight](./neki-import)
+
+Before an import into Neki, PlanetScale's sharded Postgres, run one script on your source database. It checks the roles, grants and settings the import needs, makes the role changes it can when asked, and prints a summary to send back to PlanetScale.
 
 ## [Heroku Postgres to PlanetScale for Postgres](./heroku-planetscale)
 
