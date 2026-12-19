@@ -40,10 +40,16 @@ export SPLIT_TABLES_LARGER_THAN=50GB
 
 # Output plugin for CDC. pgoutput is part of PostgreSQL core, so the source
 # server needs no extension. Use wal2json only if the migration needs it.
+# wal2json: preflight and run-migration.sh check big numbers stay exact (README "wal2json numbers").
 export OUTPUT_PLUGIN=pgoutput
 
 # Publication the pgoutput plugin streams from, passed as --publication.
 export PUBLICATION_NAME=migration_pub
+
+# wal2json only: seconds the version probe waits for open transactions (default 60, 0 = no limit).
+#export WAL2JSON_PROBE_TIMEOUT=60
+# wal2json only: answer when the probe can't tell the version. yes = 2.6+, add the flag; no = without it.
+#export WAL2JSON_NUMERIC_AS_STRING=yes
 
 # ── Filters ───────────────────────────────────────────────────────────────────
 
